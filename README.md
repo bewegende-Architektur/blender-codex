@@ -1,5 +1,7 @@
 # Codex for Blender
 
+A lightweight Blender sidebar for Codex CLI. Prompt with scene context, inspect the generated Python, and apply it to your scene.
+
 A bridge for using OpenAI Codex in Blender 3D. The add-on accesses the Codex CLI through Python's `subprocess` module and carries out Blender tasks using generated Python code. This approach lets you review and evaluate the generated code before execution.
 
 A Blender sidebar with a prompt field, model selection, reasoning levels (low through ultra), and two execution modes. Codex runs in a separate CLI process while Blender stays responsive.

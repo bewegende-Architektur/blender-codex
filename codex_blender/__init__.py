@@ -1,5 +1,6 @@
 bl_info = {
-    'name': 'Codex for Blender — Prototype', 'author': 'Codex',
+    'name': 'Codex for Blender — Prototype', 'author': 'Codex & bewegende Architektur e.U.',
+    'description': 'A lightweight Blender sidebar for Codex CLI. Prompt with scene context, inspect the generated Python, and apply it to your scene.',
     'version': (0, 2, 1), 'blender': (4, 2, 0),
     'location': '3D View > Sidebar > Codex', 'category': '3D View',
 }
