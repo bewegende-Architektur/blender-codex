@@ -4,7 +4,7 @@ A bridge for using OpenAI Codex in Blender 3D. The add-on accesses the Codex CLI
 
 A Blender sidebar with a prompt field, model selection, reasoning levels (low through ultra), and two execution modes. Codex runs in a separate CLI process while Blender stays responsive.
 
-![Codex for Blender screencast](screencast.png)
+![Codex for Blender screenshot](screenshot.png)
 
 ## Setup
 
