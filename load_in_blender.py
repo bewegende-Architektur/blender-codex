@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Open in Blender's Text Editor and Run Script. Safe to rerun after edits."""
 import importlib
 import sys

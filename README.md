@@ -42,4 +42,8 @@ Tests use a fake CLI process inside Blender 5.3 to check registration, reload, r
 
 CLI documentation: https://developers.openai.com/codex/noninteractive/
 
-Developed by bewegende Architektur e.U. and, of course, Codex Sol (Low).
+Developed by Codex & bewegende Architektur e.U.
+
+## License
+
+Licensed under the [GNU General Public License, version 3 or later](LICENSE) (SPDX: `GPL-3.0-or-later`).
