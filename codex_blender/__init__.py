@@ -17,7 +17,7 @@
 bl_info = {
     'name': 'Codex for Blender — Prototype', 'author': 'Codex & bewegende Architektur e.U.',
     'description': 'A lightweight Blender sidebar for Codex CLI. Prompt with scene context, inspect the generated Python, and apply it to your scene.',
-    'version': (0, 3, 0), 'blender': (4, 2, 0),
+    'version': (0, 5, 1), 'blender': (4, 2, 0),
     'location': '3D View > Sidebar > Codex', 'category': '3D View',
 }
 
@@ -29,28 +29,38 @@ import signal
 import subprocess
 import tempfile
 import threading
+import textwrap
 import time
 import traceback
 from pathlib import Path
 
 import bpy
-from bpy.props import StringProperty, EnumProperty
+from bpy.props import StringProperty, EnumProperty, CollectionProperty, IntProperty
 from bpy.app.handlers import persistent
 
 _events = queue.Queue()
 _job = None
 _registered = False
+_initialized = False
 _session_id = ''
+_pending_prompt = None
 _execution_feedback = 'No generated code has been executed in this conversation.'
+_chat_width = 42
+_chat_cache = None
+_SESSION_TEXT = '.Codex_Session.json'
+_CHAT_TEXT = 'Codex_Chat.txt'
 
 
 class Job:
-    def __init__(self, execution_mode='REVIEW', session_id=''):
+    def __init__(self, execution_mode='REVIEW', session_id='', task_mode='PYTHON', output_dir=''):
         self.execution_mode = execution_mode
         self.session_id = session_id
+        self.task_mode = task_mode
+        self.output_dir = output_dir
         self.cancel = threading.Event()
         self.process = None
         self.started = time.monotonic()
+        self.event_buffer = ''
 
     def stop(self):
         self.cancel.set()
@@ -65,6 +75,22 @@ class Job:
                 pass
 
 
+def forward_session_events(job, stream):
+    """Tail a separate file descriptor without moving the child's stdout offset."""
+    job.event_buffer += stream.read()
+    lines = job.event_buffer.split('\n')
+    job.event_buffer = lines.pop()
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(event, dict) and event.get('type') == 'thread.started'
+                and isinstance(event.get('thread_id'), str) and event['thread_id']):
+            job.session_id = event['thread_id']
+            _events.put((job, 'session', job.session_id))
+
+
 def worker(job, binary, model, effort, prompt):
     """No Blender API access from this thread."""
     try:
@@ -76,10 +102,15 @@ def worker(job, binary, model, effort, prompt):
                     'message': {'type': 'string'}, 'code': {'type': 'string'}},
                 'required': ['message', 'code'], 'additionalProperties': False,
             }))
+            if job.task_mode == 'FILES':
+                Path(job.output_dir).mkdir(parents=True, exist_ok=True)
             args = [binary, 'exec', '--json', '--color', 'never',
-                    '--sandbox', 'read-only', '--skip-git-repo-check',
-                    '-C', tmp, '--output-schema', str(schema),
+                    '--sandbox', 'workspace-write' if job.task_mode == 'FILES' else 'read-only',
+                    '--skip-git-repo-check',
+                    '-C', job.output_dir if job.task_mode == 'FILES' else tmp,
+                    '--output-schema', str(schema),
                     '-o', str(output)]
+            args += ['--enable' if job.task_mode == 'FILES' else '--disable', 'image_generation']
             if model:
                 args += ['--model', model]
             args += ['-c', 'model_reasoning_effort=' + json.dumps(effort)]
@@ -96,23 +127,17 @@ def worker(job, binary, model, effort, prompt):
                     return
                 job.process = subprocess.Popen(args, stdin=inp, stdout=out, stderr=err,
                                                start_new_session=(os.name == 'posix'))
-                while job.process.poll() is None:
-                    if job.cancel.wait(0.1):
-                        job.stop()
-                    if time.monotonic() - job.started > 600:
-                        job.stop()
-                        raise RuntimeError('Request timed out after 10 minutes.')
+                with open(Path(tmp) / 'stdout', encoding='utf-8') as event_stream:
+                    while job.process.poll() is None:
+                        forward_session_events(job, event_stream)
+                        if job.cancel.wait(0.1):
+                            job.stop()
+                        if time.monotonic() - job.started > 600:
+                            job.stop()
+                            raise RuntimeError('Request timed out after 10 minutes.')
+                    forward_session_events(job, event_stream)
                 if job.cancel.is_set():
                     return
-                out.seek(0)
-                for line in out:
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if event.get('type') == 'thread.started' and event.get('thread_id'):
-                        job.session_id = event['thread_id']
-                        _events.put((job, 'session', job.session_id))
                 if job.process.returncode:
                     err.seek(0)
                     out.seek(0)
@@ -122,6 +147,8 @@ def worker(job, binary, model, effort, prompt):
             result = json.loads(output.read_text(encoding='utf-8'))
             if not isinstance(result.get('message'), str) or not isinstance(result.get('code'), str):
                 raise ValueError('Invalid response format')
+            if job.task_mode == 'ANSWER':
+                result['code'] = ''
             compile(result['code'], '<Codex>', 'exec')
             _events.put((job, 'done', result))
     except Exception as exc:
@@ -135,10 +162,108 @@ def text_block(name, body):
     return text
 
 
+def persist_session():
+    text = text_block(_SESSION_TEXT, json.dumps({
+        'session_id': _session_id, 'execution_feedback': _execution_feedback,
+    }))
+    text.use_fake_user = True
+
+
+def persist_session_if_changed():
+    text = bpy.data.texts.get(_SESSION_TEXT)
+    body = json.dumps({'session_id': _session_id, 'execution_feedback': _execution_feedback})
+    if not text or text.as_string() != body:
+        persist_session()
+
+
+def append_chat(role, message):
+    text = bpy.data.texts.get(_CHAT_TEXT) or bpy.data.texts.new(_CHAT_TEXT)
+    text.use_fake_user = True
+    text.cursor_set(len(text.lines) - 1, character=len(text.lines[-1].body))
+    text.write(f'{role}: {message.strip()}\n\n')
+    refresh_chat(follow=True)
+
+
+def refresh_chat(follow=False):
+    global _chat_cache, _chat_width
+    # Use the narrowest visible sidebar so lines fit in every open view.
+    widths = [region.width for window in bpy.context.window_manager.windows
+              for area in window.screen.areas if area.type == 'VIEW_3D'
+              for region in area.regions if region.type == 'UI' and region.width > 1]
+    scale = bpy.context.preferences.system.ui_scale
+    _chat_width = max(12, int((min(widths) / scale - 65) / 7)) if widths else 42
+    text = bpy.data.texts.get(_CHAT_TEXT)
+    body = text.as_string() if text else ''
+    key = (body, _chat_width)
+    if key == _chat_cache:
+        return
+    state = bpy.context.window_manager.codex_state
+    previous = state.chat_line
+    state.chat_lines.clear()
+    for paragraph in body.rstrip().split('\n') if body else ['No messages yet.']:
+        for line in textwrap.wrap(paragraph, width=_chat_width) or ['']:
+            state.chat_lines.add().body = line
+    state.chat_line = len(state.chat_lines) - 1 if follow else min(previous, len(state.chat_lines) - 1)
+    _chat_cache = key
+
+
+@persistent
+def restore_session(_unused=None):
+    global _session_id, _execution_feedback, _chat_cache, _initialized
+    reset_conversation()
+    text = bpy.data.texts.get(_SESSION_TEXT)
+    if text:
+        try:
+            data = json.loads(text.as_string())
+            if isinstance(data, dict):
+                session_id = data.get('session_id', '')
+                feedback = data.get('execution_feedback', _execution_feedback)
+                if isinstance(session_id, str):
+                    _session_id = session_id
+                if isinstance(feedback, str):
+                    _execution_feedback = feedback
+        except (ValueError, TypeError):
+            pass
+    _chat_cache = None
+    # Keep the most recent response visible when upgrading an older file.
+    response = bpy.data.texts.get('Codex_Response.txt')
+    if not bpy.data.texts.get(_CHAT_TEXT) and response and response.as_string().strip():
+        append_chat('Codex', response.as_string())
+    refresh_chat(follow=True)
+    _initialized = True
+
+
+def ensure_initialized():
+    if not _initialized:
+        restore_session()
+
+
+@persistent
+def save_session(_unused=None):
+    global _session_id
+    ensure_initialized()
+    if _job and _job.session_id:
+        _session_id = _job.session_id
+    persist_session()
+
+
 def tick():
-    global _job, _session_id, _execution_feedback
+    global _job, _session_id, _execution_feedback, _pending_prompt
     if not _registered:
         return None
+    ensure_initialized()
+    if _pending_prompt is not None:
+        window, area, region = _pending_prompt
+        _pending_prompt = None
+        if (_job is None and window in bpy.context.window_manager.windows[:]
+                and area in window.screen.areas[:] and region in area.regions[:]):
+            try:
+                with bpy.context.temp_override(window=window, area=area, region=region):
+                    bpy.ops.codex.send()
+            except RuntimeError as exc:
+                text_block('Codex_Response.txt', str(exc))
+                append_chat('Error', str(exc))
+                bpy.context.window_manager.codex_state.status = 'Error — open response for details'
     while not _events.empty():
         job, kind, value = _events.get_nowait()
         if job is not _job:
@@ -146,16 +271,21 @@ def tick():
         state = bpy.context.window_manager.codex_state
         if kind == 'session':
             _session_id = value
+            persist_session()
             continue
         if kind == 'done':
+            if job.task_mode == 'ANSWER':
+                value = dict(value, code='')
             _execution_feedback = ('Latest generated code has not been applied.' if value['code'].strip()
                                    else 'Latest response contained no scene code.')
             text_block('Codex_Result.py', value['code'])
             text_block('Codex_Response.txt', value['message'])
+            append_chat('Codex', value['message'])
             state.status = ('Code ready — apply to scene' if value['code'].strip()
                             else 'Response ready — no scene code returned')
         else:
             text_block('Codex_Response.txt', value)
+            append_chat('Error', value)
             state.status = 'Error — open response for details'
         _job = None
         if kind == 'done' and value['code'].strip() and job.execution_mode == 'IMMEDIATE':
@@ -167,6 +297,9 @@ def tick():
                 text_block('Codex_Response.txt', traceback.format_exc())
                 state.status = 'Execution error — open response for details'
                 _execution_feedback = traceback.format_exc()[-6000:]
+                append_chat('Error', _execution_feedback)
+    persist_session_if_changed()
+    refresh_chat()
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
             if area.type == 'VIEW_3D':
@@ -187,7 +320,9 @@ def run_in_viewport():
 
 @persistent
 def reset_conversation(_unused=None):
-    global _job, _session_id, _execution_feedback
+    global _job, _session_id, _execution_feedback, _pending_prompt, _initialized
+    _initialized = False
+    _pending_prompt = None
     if _job:
         _job.stop()
         _job = None
@@ -203,15 +338,39 @@ class CODEX_OT_new_conversation(bpy.types.Operator):
     def execute(self, context):
         if _job:
             return {'CANCELLED'}
+        ensure_initialized()
         reset_conversation()
         text_block('Codex_Result.py', '')
         text_block('Codex_Response.txt', '')
+        text_block(_CHAT_TEXT, '').use_fake_user = True
+        persist_session()
+        restore_session()
         context.window_manager.codex_state.status = 'New conversation — ready'
         return {'FINISHED'}
 
 
+def prompt_confirmed(self, context):
+    """Queue UI commits; Blender operators run later on the main timer."""
+    global _pending_prompt
+    if (_registered and not bpy.app.background and _job is None and self.prompt.strip()
+            and context.window and context.area and context.area.type == 'VIEW_3D'
+            and context.region and context.region.type == 'UI'):
+        _pending_prompt = (context.window, context.area, context.region)
+
+
+class CODEX_PG_chat_line(bpy.types.PropertyGroup):
+    body: StringProperty()
+
+
+class CODEX_UL_chat(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        layout.label(text=item.body, translate=False)
+
+
 class CODEX_PG_state(bpy.types.PropertyGroup):
-    prompt: StringProperty(name='Prompt', default='Create a red cube on a ground plane')
+    prompt: StringProperty(name='Prompt', default='Create a red cube on a ground plane',
+                           description='Confirm edited text with Enter to send (leaving the field also confirms)',
+                           update=prompt_confirmed)
     binary: StringProperty(name='Codex CLI', default='codex')
     model: EnumProperty(name='Model', items=[
         ('DEFAULT', 'Codex default', 'Model from your CLI configuration'),
@@ -221,11 +380,22 @@ class CODEX_PG_state(bpy.types.PropertyGroup):
     custom_model: StringProperty(name='Model ID')
     effort: EnumProperty(name='Reasoning', items=[(x, x.capitalize(), '')
                          for x in ('low', 'medium', 'high', 'xhigh', 'ultra')], default='low')
+    task_mode: EnumProperty(name='Mode', items=[
+        ('ANSWER', '1 · Answer only', 'Answer questions without applying code or changing the scene'),
+        ('PYTHON', '2 · Blender Python', 'Return Python for Blender; Codex cannot create asset files directly'),
+        ('FILES', '3 · Python + files', 'Also allow Codex to generate images and files in the output folder'),
+    ], default='PYTHON')
+    output_dir: StringProperty(name='Output folder', subtype='DIR_PATH', default='//codex_assets/',
+                               options=({'PATH_SUPPORTS_BLEND_RELATIVE'}
+                                        if bpy.app.version >= (4, 5, 0) else set()),
+                               description='Persistent folder for generated images and other assets')
     execution_mode: EnumProperty(name='Execution', items=[
         ('IMMEDIATE', 'Run immediately', 'Apply generated Python as soon as the response arrives'),
         ('REVIEW', 'Review first', 'Review generated Python and apply it manually'),
     ], default='IMMEDIATE')
     status: StringProperty(default='Ready')
+    chat_lines: CollectionProperty(type=CODEX_PG_chat_line)
+    chat_line: IntProperty(default=0, min=0)
 
 
 class CODEX_OT_send(bpy.types.Operator):
@@ -233,7 +403,9 @@ class CODEX_OT_send(bpy.types.Operator):
     bl_label = 'Send to Codex'
 
     def execute(self, context):
-        global _job
+        global _job, _pending_prompt
+        ensure_initialized()
+        _pending_prompt = None
         s = context.window_manager.codex_state
         if _job:
             return {'CANCELLED'}
@@ -247,21 +419,54 @@ class CODEX_OT_send(bpy.types.Operator):
                  'objects': [{'name': o.name, 'type': o.type,
                               'location': list(o.location), 'selected': o.select_get()}
                              for o in list(context.scene.objects)[:200]]}
-        prompt = ('You are a Blender Python assistant. Return a JSON object with message '
-                  '(English explanation) and code (executable bpy Python, no markdown). '
-                  'The code will run inside the current Blender scene. '
-                  'Do not run commands or change files yourself. Do not access network or files '
-                  'from generated code unless explicitly requested. Preserve existing objects '
-                  'unless asked to remove them. For creation requests return code that actually creates '
-                  'the objects. For colored objects set both material.diffuse_color and the '
-                  'Principled BSDF Base Color. Select created objects. '
-                  'For advice only, return empty code. '
+        output_dir = ''
+        if s.task_mode == 'FILES':
+            if not s.output_dir.strip():
+                self.report({'ERROR'}, 'Choose an output folder for generated files.')
+                return {'CANCELLED'}
+            if not bpy.data.filepath and (s.output_dir.startswith('//')
+                    or not os.path.isabs(os.path.expanduser(s.output_dir))):
+                self.report({'ERROR'}, 'Save the Blender file first or choose an absolute output folder.')
+                return {'CANCELLED'}
+            output_dir = str(Path(bpy.path.abspath(os.path.expanduser(s.output_dir))).resolve())
+        instructions = {
+            'ANSWER': ('Answer only. Do not modify the scene, create files, run commands, or invoke '
+                       'tools that change anything. Always return empty code. You may discuss Python '
+                       'in the message, but it will not be executed.'),
+            'PYTHON': ('Return executable bpy Python for requested scene changes. Do not run commands '
+                       'or create/change files yourself. Do not access network or files from generated '
+                       'code unless explicitly requested.'),
+            'FILES': ('You may use tools to create requested images and other asset files. '
+                      'Keep deliverable files in the output folder: ' + json.dumps(output_dir) + '. '
+                      'Use the actual image generation tool for AI-image requests; do not silently '
+                      'substitute procedural drawings. If the tool is unavailable, explain this clearly. '
+                      'Use absolute paths to generated assets in Blender code. When applying image '
+                      'textures, pack loaded images into the blend file. Do not modify unrelated files. '
+                      'Do not change the live Blender scene yourself; return bpy Python for that. '
+                      'List created asset paths in the message. Return empty code when only files '
+                      'or advice were requested.'),
+        }
+        prompt = ('You are a Blender assistant. Return a JSON object with message '
+                  '(explanation for the user) and code (executable bpy Python, no markdown; '
+                  'empty when no scene changes are requested). '
+                  'Current request mode: ' + s.task_mode + '. These mode instructions override '
+                  'instructions from earlier turns. ' + instructions[s.task_mode] + ' '
+                  'Any returned code will run inside the current Blender scene. '
+                  'Preserve existing objects unless asked to remove them. For creation requests '
+                  'in a Python mode return code that actually creates the objects. For colored '
+                  'objects set both material.diffuse_color and the Principled BSDF Base Color. '
+                  'Select created objects. For advice only, return empty code. '
                   'Scene snapshot: ' + json.dumps(scene) +
                   '\nExecution feedback (scene may also have been edited manually): ' +
                   _execution_feedback + '\nUser request: ' + s.prompt)
         text_block('Codex_Result.py', '')
         text_block('Codex_Response.txt', '')
-        _job = Job(s.execution_mode, _session_id)
+        previous_chat = bpy.data.texts.get(_CHAT_TEXT)
+        if not _session_id and previous_chat and previous_chat.as_string().strip():
+            # Keep orphaned display history, but do not present it as model context.
+            previous_chat.name = 'Codex_Chat_Previous.txt'
+        append_chat('You', s.prompt)
+        _job = Job(s.execution_mode, _session_id, s.task_mode, output_dir)
         s.status = 'Codex is working …'
         threading.Thread(target=worker, args=(_job, binary, model, s.effort, prompt), daemon=True).start()
         return {'FINISHED'}
@@ -273,9 +478,14 @@ class CODEX_OT_cancel(bpy.types.Operator):
 
     def execute(self, context):
         global _job
+        global _session_id
         if _job:
             _job.stop()
+            if _job.session_id:
+                _session_id = _job.session_id
+                persist_session()
             _job = None
+        append_chat('System', 'Request cancelled.')
         context.window_manager.codex_state.status = 'Cancelled'
         return {'FINISHED'}
 
@@ -302,18 +512,22 @@ class CODEX_OT_apply(bpy.types.Operator):
     def execute(self, context):
         global _execution_feedback
         text = bpy.data.texts.get('Codex_Result.py')
-        if _job or not text or not text.as_string().strip():
+        if (context.window_manager.codex_state.task_mode == 'ANSWER'
+                or _job or not text or not text.as_string().strip()):
             return {'CANCELLED'}
         try:
             exec(compile(text.as_string(), text.name, 'exec'), {'bpy': bpy, '__name__': '__main__'})
         except Exception as exc:
             _execution_feedback = 'Execution failed (partial scene changes possible):\n' + traceback.format_exc()[-6000:]
             text_block('Codex_Response.txt', traceback.format_exc())
+            append_chat('Error', _execution_feedback)
+            persist_session()
             self.report({'ERROR'}, str(exc))
             context.window_manager.codex_state.status = 'Python error — open response for details'
             # FINISHED preserves undo for partial scene changes.
             return {'FINISHED'}
         _execution_feedback = 'Latest generated code was applied successfully.'
+        persist_session()
         context.window_manager.codex_state.status = 'Applied to scene'
         return {'FINISHED'}
 
@@ -330,20 +544,30 @@ class CODEX_PT_panel(bpy.types.Panel):
         s = context.window_manager.codex_state
         col = layout.column()
         col.enabled = _job is None
-        col.label(text='Conversation active' if _session_id else 'New conversation')
-        col.operator('codex.new_conversation', icon='ADD')
+        col.label(text='Active session' if _session_id else 'New session')
+        if _session_id:
+            col.operator('codex.new_conversation', icon='ADD')
+        layout.template_list('CODEX_UL_chat', '', s, 'chat_lines', s, 'chat_line',
+                             rows=10, maxrows=10)
+        col = layout.column()
+        col.enabled = _job is None
         col.prop(s, 'prompt', text='')
+        col.prop(s, 'task_mode')
+        if s.task_mode == 'FILES':
+            col.prop(s, 'output_dir')
         col.prop(s, 'model')
         if s.model == 'CUSTOM':
             col.prop(s, 'custom_model')
         col.prop(s, 'effort')
         col.prop(s, 'binary')
-        col.prop(s, 'execution_mode')
-        col.operator('codex.send', text=('Generate and run' if s.execution_mode == 'IMMEDIATE'
+        if s.task_mode != 'ANSWER':
+            col.prop(s, 'execution_mode')
+        col.operator('codex.send', text=('Ask Codex' if s.task_mode == 'ANSWER'
+                                       else 'Generate and run' if s.execution_mode == 'IMMEDIATE'
                                        else 'Generate for review'), icon='PLAY')
         if _job:
             layout.operator('codex.cancel', icon='CANCEL')
-        if s.execution_mode == 'REVIEW':
+        if s.task_mode != 'ANSWER' and s.execution_mode == 'REVIEW':
             layout.operator('codex.open_text', text='Review Python', icon='FILE_SCRIPT')
             row = layout.row()
             text = bpy.data.texts.get('Codex_Result.py')
@@ -352,16 +576,19 @@ class CODEX_PT_panel(bpy.types.Panel):
             row.operator('codex.apply', text='Apply to scene', icon='CHECKMARK')
 
 
-classes = (CODEX_PG_state, CODEX_OT_new_conversation, CODEX_OT_send, CODEX_OT_cancel, CODEX_OT_open, CODEX_OT_apply, CODEX_PT_panel)
+classes = (CODEX_PG_chat_line, CODEX_UL_chat, CODEX_PG_state, CODEX_OT_new_conversation, CODEX_OT_send, CODEX_OT_cancel, CODEX_OT_open, CODEX_OT_apply, CODEX_PT_panel)
 
 
 def register():
-    global _registered
+    global _registered, _initialized
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.codex_state = bpy.props.PointerProperty(type=CODEX_PG_state)
-    reset_conversation()
+    # register() runs under Blender's RestrictData: defer all file reads to tick().
+    _initialized = False
     bpy.app.handlers.load_pre.append(reset_conversation)
+    bpy.app.handlers.load_post.append(restore_session)
+    bpy.app.handlers.save_pre.append(save_session)
     _registered = True
     bpy.app.timers.register(tick, first_interval=0.25, persistent=True)
 
@@ -369,8 +596,11 @@ def register():
 def unregister():
     global _registered
     _registered = False
-    if reset_conversation in bpy.app.handlers.load_pre:
-        bpy.app.handlers.load_pre.remove(reset_conversation)
+    for handlers, callback in ((bpy.app.handlers.load_pre, reset_conversation),
+                               (bpy.app.handlers.load_post, restore_session),
+                               (bpy.app.handlers.save_pre, save_session)):
+        if callback in handlers:
+            handlers.remove(callback)
     reset_conversation()
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)
