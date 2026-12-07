@@ -17,11 +17,12 @@
 bl_info = {
     'name': 'Codex for Blender — Prototype', 'author': 'Codex & bewegende Architektur e.U.',
     'description': 'A lightweight Blender sidebar for Codex CLI. Prompt with scene context, inspect the generated Python, and apply it to your scene.',
-    'version': (0, 5, 1), 'blender': (4, 2, 0),
+    'version': (0, 6, 3), 'blender': (4, 2, 0),
     'location': '3D View > Sidebar > Codex', 'category': '3D View',
 }
 
 import json
+from decimal import Decimal, InvalidOperation
 import os
 import queue
 import shutil
@@ -43,12 +44,18 @@ _job = None
 _registered = False
 _initialized = False
 _session_id = ''
-_pending_prompt = None
 _execution_feedback = 'No generated code has been executed in this conversation.'
 _chat_width = 42
 _chat_cache = None
 _SESSION_TEXT = '.Codex_Session.json'
 _CHAT_TEXT = 'Codex_Chat.txt'
+_usage_events = queue.Queue()
+_usage_job = None
+_usage_limits = []
+_usage_credits = 'Credits unavailable'
+_usage_status = 'Limits not loaded'
+_SETTINGS = ('binary', 'model', 'custom_model', 'effort', 'task_mode',
+             'output_dir', 'execution_mode')
 
 
 class Job:
@@ -162,18 +169,35 @@ def text_block(name, body):
     return text
 
 
-def persist_session():
-    text = text_block(_SESSION_TEXT, json.dumps({
+def session_body():
+    state = bpy.context.window_manager.codex_state
+    return json.dumps({
         'session_id': _session_id, 'execution_feedback': _execution_feedback,
-    }))
+        'settings': {name: getattr(state, name) for name in _SETTINGS},
+    })
+
+
+def persist_session():
+    text = text_block(_SESSION_TEXT, session_body())
     text.use_fake_user = True
 
 
 def persist_session_if_changed():
     text = bpy.data.texts.get(_SESSION_TEXT)
-    body = json.dumps({'session_id': _session_id, 'execution_feedback': _execution_feedback})
-    if not text or text.as_string() != body:
+    if not text or text.as_string() != session_body():
         persist_session()
+
+
+def restore_settings(settings):
+    state = bpy.context.window_manager.codex_state
+    for name in _SETTINGS:
+        prop = state.bl_rna.properties[name]
+        value = settings.get(name, prop.default)
+        if not isinstance(value, str):
+            value = prop.default
+        if prop.type == 'ENUM' and value not in prop.enum_items.keys():
+            value = prop.default
+        setattr(state, name, value)
 
 
 def append_chat(role, message):
@@ -211,11 +235,15 @@ def refresh_chat(follow=False):
 def restore_session(_unused=None):
     global _session_id, _execution_feedback, _chat_cache, _initialized
     reset_conversation()
+    restore_settings({})
     text = bpy.data.texts.get(_SESSION_TEXT)
     if text:
         try:
             data = json.loads(text.as_string())
             if isinstance(data, dict):
+                settings = data.get('settings', {})
+                if isinstance(settings, dict):
+                    restore_settings(settings)
                 session_id = data.get('session_id', '')
                 feedback = data.get('execution_feedback', _execution_feedback)
                 if isinstance(session_id, str):
@@ -248,22 +276,19 @@ def save_session(_unused=None):
 
 
 def tick():
-    global _job, _session_id, _execution_feedback, _pending_prompt
+    global _job, _session_id, _execution_feedback
     if not _registered:
         return None
     ensure_initialized()
-    if _pending_prompt is not None:
-        window, area, region = _pending_prompt
-        _pending_prompt = None
-        if (_job is None and window in bpy.context.window_manager.windows[:]
-                and area in window.screen.areas[:] and region in area.regions[:]):
-            try:
-                with bpy.context.temp_override(window=window, area=area, region=region):
-                    bpy.ops.codex.send()
-            except RuntimeError as exc:
-                text_block('Codex_Response.txt', str(exc))
-                append_chat('Error', str(exc))
-                bpy.context.window_manager.codex_state.status = 'Error — open response for details'
+    global _usage_job, _usage_limits, _usage_status, _usage_credits
+    while not _usage_events.empty():
+        job, lines, credits, error = _usage_events.get_nowait()
+        if job is _usage_job:
+            _usage_job = None
+            if not error:
+                _usage_limits = lines
+                _usage_credits = credits
+            _usage_status = error or ('Updated ' + time.strftime('%H:%M:%S'))
     while not _events.empty():
         job, kind, value = _events.get_nowait()
         if job is not _job:
@@ -320,9 +345,8 @@ def run_in_viewport():
 
 @persistent
 def reset_conversation(_unused=None):
-    global _job, _session_id, _execution_feedback, _pending_prompt, _initialized
+    global _job, _session_id, _execution_feedback, _initialized
     _initialized = False
-    _pending_prompt = None
     if _job:
         _job.stop()
         _job = None
@@ -349,13 +373,125 @@ class CODEX_OT_new_conversation(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def prompt_confirmed(self, context):
-    """Queue UI commits; Blender operators run later on the main timer."""
-    global _pending_prompt
-    if (_registered and not bpy.app.background and _job is None and self.prompt.strip()
-            and context.window and context.area and context.area.type == 'VIEW_3D'
-            and context.region and context.region.type == 'UI'):
-        _pending_prompt = (context.window, context.area, context.region)
+def format_limits(result):
+    buckets = result.get('rateLimitsByLimitId')
+    if not isinstance(buckets, dict) or not buckets:
+        buckets = {'codex': result.get('rateLimits')}
+    limits = []
+    for key, bucket in buckets.items():
+        if not isinstance(bucket, dict):
+            continue
+        for name in ('primary', 'secondary'):
+            window = bucket.get(name)
+            if not isinstance(window, dict):
+                continue
+            used = window.get('usedPercent')
+            if not isinstance(used, (int, float)) or isinstance(used, bool):
+                continue
+            minutes = window.get('windowDurationMins')
+            label = {300: '5 hours', 1440: 'Daily', 10080: 'Weekly'}.get(minutes)
+            label = label or (f'{minutes} min' if minutes else name.capitalize())
+            reset = window.get('resetsAt')
+            limits.append({'bucket': bucket.get('limitName') or key, 'window': label,
+                           'used': max(0, min(100, used)),
+                           'reset': (time.strftime('%I:%M %p on %d %b', time.localtime(reset)).lstrip('0')
+                                     if isinstance(reset, (int, float)) else 'Not provided')})
+    return limits
+
+
+def format_credits(result):
+    buckets = result.get('rateLimitsByLimitId')
+    bucket = buckets.get('codex') if isinstance(buckets, dict) else None
+    if not isinstance(bucket, dict):
+        bucket = result.get('rateLimits')
+    credits = bucket.get('credits') if isinstance(bucket, dict) else None
+    if not isinstance(credits, dict):
+        return 'Credits unavailable'
+    if credits.get('unlimited') is True:
+        return 'Unlimited credits'
+    balance = credits.get('balance')
+    if isinstance(balance, (str, int, float)) and not isinstance(balance, bool):
+        try:
+            amount = Decimal(str(balance))
+            if amount.is_finite() and amount >= 0:
+                return f'{int(amount)} credits'
+        except InvalidOperation:
+            pass
+    if credits.get('hasCredits') is False:
+        return '0 credits'
+    return 'Credits available' if credits.get('hasCredits') is True else 'Credits unavailable'
+
+
+def usage_worker(job, binary):
+    process = None
+    watchdog = None
+    try:
+        with tempfile.TemporaryFile() as errors:
+            process = subprocess.Popen([binary, 'app-server'], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=errors, text=True,
+                                       encoding='utf-8', start_new_session=(os.name == 'posix'))
+            job.process = process
+            if job.cancel.is_set():
+                return
+            watchdog = threading.Timer(20, job.stop)
+            watchdog.start()
+            def send(message):
+                process.stdin.write(json.dumps(message) + '\n')
+                process.stdin.flush()
+            send({'id': 0, 'method': 'initialize', 'params': {'clientInfo': {
+                'name': 'codex_blender', 'title': 'Codex for Blender', 'version': '0.6.3'}}})
+            for line in process.stdout:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get('id') not in (0, 1):
+                    continue
+                if message.get('error'):
+                    raise RuntimeError('Status unavailable — check CLI login/version')
+                if message.get('id') == 0:
+                    send({'method': 'initialized', 'params': {}})
+                    send({'id': 1, 'method': 'account/rateLimits/read'})
+                elif message.get('id') == 1:
+                    result = message.get('result') or {}
+                    lines = format_limits(result)
+                    credits = format_credits(result)
+                    _usage_events.put((job, lines, credits, '' if lines or credits != 'Credits unavailable'
+                                       else 'No account status available'))
+                    return
+            raise RuntimeError('Status unavailable — timeout or CLI exited')
+    except Exception:
+        _usage_events.put((job, [], '', 'Status unavailable — check CLI login/version or retry'))
+    finally:
+        if watchdog:
+            watchdog.cancel()
+        job.stop()
+        if process:
+            process.wait()
+            process.stdin.close()
+            process.stdout.close()
+
+
+class CODEX_OT_refresh_limits(bpy.types.Operator):
+    bl_idname = 'codex.refresh_limits'
+    bl_label = 'Get Status'
+    bl_description = 'Read account limits without sending a chat message or using a model'
+
+    def execute(self, context):
+        global _usage_job, _usage_status, _usage_limits
+        if _usage_job:
+            return {'CANCELLED'}
+        binary_path = context.window_manager.codex_state.binary
+        binary = shutil.which(bpy.path.abspath(binary_path) if binary_path.startswith('//') else binary_path)
+        if not binary:
+            self.report({'ERROR'}, 'Codex CLI not found')
+            return {'CANCELLED'}
+        _usage_job = Job()
+        _usage_status = 'Loading status …'
+        threading.Thread(target=usage_worker, args=(_usage_job, binary), daemon=True).start()
+        return {'FINISHED'}
 
 
 class CODEX_PG_chat_line(bpy.types.PropertyGroup):
@@ -369,8 +505,7 @@ class CODEX_UL_chat(bpy.types.UIList):
 
 class CODEX_PG_state(bpy.types.PropertyGroup):
     prompt: StringProperty(name='Prompt', default='Create a red cube on a ground plane',
-                           description='Confirm edited text with Enter to send (leaving the field also confirms)',
-                           update=prompt_confirmed)
+                           description='Enter or clicking outside keeps the draft; use Generate to send')
     binary: StringProperty(name='Codex CLI', default='codex')
     model: EnumProperty(name='Model', items=[
         ('DEFAULT', 'Codex default', 'Model from your CLI configuration'),
@@ -403,9 +538,8 @@ class CODEX_OT_send(bpy.types.Operator):
     bl_label = 'Send to Codex'
 
     def execute(self, context):
-        global _job, _pending_prompt
+        global _job
         ensure_initialized()
-        _pending_prompt = None
         s = context.window_manager.codex_state
         if _job:
             return {'CANCELLED'}
@@ -467,6 +601,7 @@ class CODEX_OT_send(bpy.types.Operator):
             previous_chat.name = 'Codex_Chat_Previous.txt'
         append_chat('You', s.prompt)
         _job = Job(s.execution_mode, _session_id, s.task_mode, output_dir)
+        s.prompt = ''
         s.status = 'Codex is working …'
         threading.Thread(target=worker, args=(_job, binary, model, s.effort, prompt), daemon=True).start()
         return {'FINISHED'}
@@ -567,6 +702,36 @@ class CODEX_PT_panel(bpy.types.Panel):
                                        else 'Generate for review'), icon='PLAY')
         if _job:
             layout.operator('codex.cancel', icon='CANCEL')
+        box = layout.box()
+        has_status = bool(_usage_limits) or _usage_credits != 'Credits unavailable'
+        if has_status:
+            box.label(text='Local background server')
+            model = (s.custom_model if s.model == 'CUSTOM' else
+                     s.bl_rna.properties['model'].enum_items[s.model].name)
+            for line in textwrap.wrap(f'{model} (reasoning {s.effort})', width=_chat_width):
+                box.label(text=line, translate=False)
+            for limit in _usage_limits:
+                group = box.column(align=True)
+                if limit['bucket'] != 'codex':
+                    group.label(text=limit['bucket'], translate=False)
+                row = group.row(align=True)
+                bar = row.split(factor=0.72)
+                remaining = 100 - limit['used']
+                bar.progress(factor=remaining / 100, type='BAR', text=' ')
+                bar.label(text=f"{remaining:g}% left", translate=False)
+                reset = group.row()
+                reset.enabled = False
+                reset.label(text=f"(resets {limit['reset']})", translate=False)
+            box.label(text=_usage_credits, translate=False)
+        if (_usage_status != 'Limits not loaded' and
+                not _usage_status.startswith('Updated ')):
+            for line in textwrap.wrap(_usage_status, width=_chat_width):
+                box.label(text=line, translate=False)
+        row = box.row()
+        row.enabled = _usage_job is None
+        row.operator('codex.refresh_limits',
+                     text='Refresh Status' if has_status else 'Get Status',
+                     icon='FILE_REFRESH')
         if s.task_mode != 'ANSWER' and s.execution_mode == 'REVIEW':
             layout.operator('codex.open_text', text='Review Python', icon='FILE_SCRIPT')
             row = layout.row()
@@ -576,7 +741,7 @@ class CODEX_PT_panel(bpy.types.Panel):
             row.operator('codex.apply', text='Apply to scene', icon='CHECKMARK')
 
 
-classes = (CODEX_PG_chat_line, CODEX_UL_chat, CODEX_PG_state, CODEX_OT_new_conversation, CODEX_OT_send, CODEX_OT_cancel, CODEX_OT_open, CODEX_OT_apply, CODEX_PT_panel)
+classes = (CODEX_OT_refresh_limits, CODEX_PG_chat_line, CODEX_UL_chat, CODEX_PG_state, CODEX_OT_new_conversation, CODEX_OT_send, CODEX_OT_cancel, CODEX_OT_open, CODEX_OT_apply, CODEX_PT_panel)
 
 
 def register():
@@ -594,7 +759,10 @@ def register():
 
 
 def unregister():
-    global _registered
+    global _registered, _usage_job
+    if _usage_job:
+        _usage_job.stop()
+        _usage_job = None
     _registered = False
     for handlers, callback in ((bpy.app.handlers.load_pre, reset_conversation),
                                (bpy.app.handlers.load_post, restore_session),

@@ -45,7 +45,9 @@ pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
     fake.chmod(0o755)
     s.binary = str(fake)
     addon.text_block(addon._CHAT_TEXT, 'Old display-only conversation')
+    s.prompt = 'Create a test cube'
     assert bpy.ops.codex.send() == {'FINISHED'}
+    assert s.prompt == ''
     deadline = time.monotonic() + 15
     while addon._job and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -63,14 +65,20 @@ pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
     assert s.chat_lines and s.chat_line == len(s.chat_lines) - 1
     # Save the file, restart the add-on, and reopen it in a fresh Blender process.
     saved = Path(tmp) / 'session.blend'
+    s.model = 'CUSTOM'
+    s.custom_model = 'test-model'
+    s.effort = 'high'
+    s.output_dir = '//saved-assets/'
     bpy.ops.wm.save_as_mainfile(filepath=str(saved))
     addon.unregister()
     with RestrictBlend():
         addon.register()
     addon.tick()
     s = bpy.context.window_manager.codex_state
-    s.binary = str(fake)
-    s.execution_mode = 'REVIEW'
+    assert s.binary == str(fake)
+    assert s.execution_mode == 'REVIEW'
+    assert s.model == 'CUSTOM' and s.custom_model == 'test-model'
+    assert s.effort == 'high' and s.output_dir == '//saved-assets/'
     assert addon._session_id == '11111111-1111-4111-8111-111111111111'
     assert addon._execution_feedback == 'Latest generated code was applied successfully.'
     check = Path(tmp) / 'check_saved.py'
@@ -85,8 +93,14 @@ assert addon._session_id == '11111111-1111-4111-8111-111111111111'
 assert addon._execution_feedback == 'Latest generated code was applied successfully.'
 assert 'Codex: Test cube created' in bpy.data.texts['Codex_Chat.txt'].as_string()
 assert bpy.context.window_manager.codex_state.chat_lines
+s = bpy.context.window_manager.codex_state
+assert s.model == 'CUSTOM' and s.custom_model == 'test-model'
+assert s.effort == 'high' and s.execution_mode == 'REVIEW'
+assert s.output_dir == '//saved-assets/'
 bpy.ops.wm.read_homefile(use_empty=True)
 assert addon._session_id == ''
+assert bpy.context.window_manager.codex_state.model == 'DEFAULT'
+assert bpy.context.window_manager.codex_state.effort == 'low'
 assert 'Codex_Chat.txt' not in bpy.data.texts
 bpy.ops.wm.open_mainfile(filepath=%r)
 assert addon._session_id == '11111111-1111-4111-8111-111111111111'
@@ -107,6 +121,7 @@ print('CODEX_PERSISTENCE_OK')
     # Immediate mode applies without a manual action. Mode is captured at send.
     bpy.data.objects.remove(bpy.data.objects['CodexSmoke'], do_unlink=True)
     s.execution_mode = 'IMMEDIATE'
+    s.prompt = 'Create a test cube'
     bpy.ops.codex.send()
     s.execution_mode = 'REVIEW'
     deadline = time.monotonic() + 15
@@ -130,6 +145,7 @@ print('CODEX_PERSISTENCE_OK')
     assert s.status == 'Response ready — no scene code returned'
     # Nonzero exit produces useful diagnostics rather than stale executable code.
     fake.write_text('#!/usr/bin/env python3\nimport sys\nsys.stderr.write("test failure")\nsys.exit(1)\n')
+    s.prompt = 'Create a test cube'
     bpy.ops.codex.send()
     deadline = time.monotonic() + 15
     while addon._job and time.monotonic() < deadline:
@@ -138,6 +154,7 @@ print('CODEX_PERSISTENCE_OK')
     assert 'test failure' in bpy.data.texts['Codex_Response.txt'].as_string()
     assert not bpy.data.texts['Codex_Result.py'].as_string()
     fake.write_text('#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n')
+    s.prompt = 'Create a test cube'
     bpy.ops.codex.send()
     job = addon._job
     time.sleep(0.2)
@@ -153,6 +170,7 @@ import json, time
 print(json.dumps({'type': 'thread.started', 'thread_id': '22222222-2222-4222-8222-222222222222'}), flush=True)
 time.sleep(30)
 """)
+    s.prompt = 'Create a test cube'
     bpy.ops.codex.send()
     deadline = time.monotonic() + 10
     while addon._session_id != '22222222-2222-4222-8222-222222222222' and time.monotonic() < deadline:
@@ -178,7 +196,9 @@ pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
     s.task_mode = 'ANSWER'
     s.execution_mode = 'IMMEDIATE'
     before = set(bpy.data.objects.keys())
+    s.prompt = 'Create a test cube'
     assert bpy.ops.codex.send() == {'FINISHED'}
+    assert s.prompt == ''
     deadline = time.monotonic() + 15
     while addon._job and time.monotonic() < deadline:
         time.sleep(0.05)
@@ -208,7 +228,9 @@ pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
     s.task_mode = 'FILES'
     s.output_dir = str(Path(tmp) / 'assets')
     s.execution_mode = 'REVIEW'
+    s.prompt = 'Create a test cube'
     assert bpy.ops.codex.send() == {'FINISHED'}
+    assert s.prompt == ''
     assert addon._job.task_mode == 'FILES'
     s.task_mode = 'PYTHON'
     s.output_dir = str(Path(tmp) / 'other-assets')
@@ -223,6 +245,54 @@ pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
     assert bpy.data.objects.get('CodexFilesSmoke') is None
     assert bpy.ops.codex.apply() == {'FINISHED'}
     assert bpy.data.objects.get('CodexFilesSmoke') is not None
+# Native text commits keep the draft and never queue a request.
+s.prompt = 'Draft stays'
+addon.tick()
+assert s.prompt == 'Draft stays' and addon._job is None
+# Account status has its own process and never starts a model/chat request.
+with tempfile.TemporaryDirectory() as tmp:
+    fake = Path(tmp) / 'fake-status'
+    fake.write_text('''#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1:] == ['app-server']
+init = json.loads(sys.stdin.readline())
+assert init['method'] == 'initialize'
+print(json.dumps({'id': 0, 'result': {}}), flush=True)
+assert json.loads(sys.stdin.readline())['method'] == 'initialized'
+request = json.loads(sys.stdin.readline())
+assert request['method'] == 'account/rateLimits/read'
+print(json.dumps({'id': 1, 'result': {'rateLimits': {
+    'credits': {'hasCredits': True, 'unlimited': False, 'balance': '608.087492000'},
+    'primary': {'usedPercent': 25, 'windowDurationMins': 300, 'resetsAt': 1800000000},
+    'secondary': {'usedPercent': 80, 'windowDurationMins': 10080}}}}), flush=True)
+''')
+    fake.chmod(0o755)
+    s.binary = str(fake)
+    chat = bpy.data.texts[addon._CHAT_TEXT].as_string()
+    assert bpy.ops.codex.refresh_limits() == {'FINISHED'}
+    deadline = time.monotonic() + 10
+    while addon._usage_job and time.monotonic() < deadline:
+        time.sleep(0.05)
+        addon.tick()
+    assert addon._usage_job is None
+    assert addon._usage_credits == '608 credits'
+    assert any(limit['window'] == '5 hours' and limit['used'] == 25
+               for limit in addon._usage_limits)
+    assert any(limit['window'] == 'Weekly' and limit['used'] == 80
+               for limit in addon._usage_limits)
+    assert bpy.data.texts[addon._CHAT_TEXT].as_string() == chat
+    assert addon._job is None
+    fake.write_text('#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n')
+    assert bpy.ops.codex.refresh_limits() == {'FINISHED'}
+    deadline = time.monotonic() + 10
+    while addon._usage_job and time.monotonic() < deadline:
+        time.sleep(0.05)
+        addon.tick()
+    assert addon._usage_limits and 'unavailable' in addon._usage_status
+assert addon.format_limits({'rateLimits': {'primary': None}}) == []
+assert addon.format_credits({}) == 'Credits unavailable'
+assert addon.format_credits({'rateLimits': {'credits': {'unlimited': True}}}) == 'Unlimited credits'
+assert addon.format_credits({'rateLimits': {'credits': {'hasCredits': False}}}) == '0 credits'
 addon.append_chat('Codex', 'A long response with wrapped lines. ' * 60)
 assert len(s.chat_lines) > 10
 assert all(len(line.body) <= addon._chat_width for line in s.chat_lines)
