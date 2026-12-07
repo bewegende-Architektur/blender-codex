@@ -17,7 +17,7 @@
 bl_info = {
     'name': 'Codex for Blender — Prototype', 'author': 'Codex & bewegende Architektur e.U.',
     'description': 'A lightweight Blender sidebar for Codex CLI. Prompt with scene context, inspect the generated Python, and apply it to your scene.',
-    'version': (0, 2, 1), 'blender': (4, 2, 0),
+    'version': (0, 3, 0), 'blender': (4, 2, 0),
     'location': '3D View > Sidebar > Codex', 'category': '3D View',
 }
 
@@ -35,15 +35,19 @@ from pathlib import Path
 
 import bpy
 from bpy.props import StringProperty, EnumProperty
+from bpy.app.handlers import persistent
 
 _events = queue.Queue()
 _job = None
 _registered = False
+_session_id = ''
+_execution_feedback = 'No generated code has been executed in this conversation.'
 
 
 class Job:
-    def __init__(self, execution_mode='REVIEW'):
+    def __init__(self, execution_mode='REVIEW', session_id=''):
         self.execution_mode = execution_mode
+        self.session_id = session_id
         self.cancel = threading.Event()
         self.process = None
         self.started = time.monotonic()
@@ -74,11 +78,14 @@ def worker(job, binary, model, effort, prompt):
             }))
             args = [binary, 'exec', '--json', '--color', 'never',
                     '--sandbox', 'read-only', '--skip-git-repo-check',
-                    '--ephemeral', '-C', tmp, '--output-schema', str(schema),
+                    '-C', tmp, '--output-schema', str(schema),
                     '-o', str(output)]
             if model:
                 args += ['--model', model]
-            args += ['-c', 'model_reasoning_effort=' + json.dumps(effort), '-']
+            args += ['-c', 'model_reasoning_effort=' + json.dumps(effort)]
+            if job.session_id:
+                args += ['resume', job.session_id]
+            args += ['-']
             # Files prevent pipe deadlocks, including large prompts and stderr.
             with open(Path(tmp) / 'input', 'w+', encoding='utf-8') as inp, \
                  open(Path(tmp) / 'stdout', 'w+', encoding='utf-8') as out, \
@@ -97,10 +104,21 @@ def worker(job, binary, model, effort, prompt):
                         raise RuntimeError('Request timed out after 10 minutes.')
                 if job.cancel.is_set():
                     return
+                out.seek(0)
+                for line in out:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    if event.get('type') == 'thread.started' and event.get('thread_id'):
+                        job.session_id = event['thread_id']
+                        _events.put((job, 'session', job.session_id))
                 if job.process.returncode:
                     err.seek(0)
                     out.seek(0)
                     raise RuntimeError((err.read() + '\n' + out.read())[-6000:])
+            if not job.session_id:
+                raise RuntimeError('Codex did not return a session ID. Check your CLI version.')
             result = json.loads(output.read_text(encoding='utf-8'))
             if not isinstance(result.get('message'), str) or not isinstance(result.get('code'), str):
                 raise ValueError('Invalid response format')
@@ -118,7 +136,7 @@ def text_block(name, body):
 
 
 def tick():
-    global _job
+    global _job, _session_id, _execution_feedback
     if not _registered:
         return None
     while not _events.empty():
@@ -126,7 +144,12 @@ def tick():
         if job is not _job:
             continue
         state = bpy.context.window_manager.codex_state
+        if kind == 'session':
+            _session_id = value
+            continue
         if kind == 'done':
+            _execution_feedback = ('Latest generated code has not been applied.' if value['code'].strip()
+                                   else 'Latest response contained no scene code.')
             text_block('Codex_Result.py', value['code'])
             text_block('Codex_Response.txt', value['message'])
             state.status = ('Code ready — apply to scene' if value['code'].strip()
@@ -143,6 +166,7 @@ def tick():
             except Exception:
                 text_block('Codex_Response.txt', traceback.format_exc())
                 state.status = 'Execution error — open response for details'
+                _execution_feedback = traceback.format_exc()[-6000:]
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
             if area.type == 'VIEW_3D':
@@ -159,6 +183,31 @@ def run_in_viewport():
                     with bpy.context.temp_override(window=window, area=area, region=region):
                         return bpy.ops.codex.apply('EXEC_DEFAULT', not bpy.app.background)
     return bpy.ops.codex.apply('EXEC_DEFAULT', not bpy.app.background)
+
+
+@persistent
+def reset_conversation(_unused=None):
+    global _job, _session_id, _execution_feedback
+    if _job:
+        _job.stop()
+        _job = None
+    _session_id = ''
+    _execution_feedback = 'No generated code has been executed in this conversation.'
+
+
+class CODEX_OT_new_conversation(bpy.types.Operator):
+    bl_idname = 'codex.new_conversation'
+    bl_label = 'New conversation'
+    bl_description = 'Start a fresh conversation; previous Codex session files are kept'
+
+    def execute(self, context):
+        if _job:
+            return {'CANCELLED'}
+        reset_conversation()
+        text_block('Codex_Result.py', '')
+        text_block('Codex_Response.txt', '')
+        context.window_manager.codex_state.status = 'New conversation — ready'
+        return {'FINISHED'}
 
 
 class CODEX_PG_state(bpy.types.PropertyGroup):
@@ -207,10 +256,12 @@ class CODEX_OT_send(bpy.types.Operator):
                   'the objects. For colored objects set both material.diffuse_color and the '
                   'Principled BSDF Base Color. Select created objects. '
                   'For advice only, return empty code. '
-                  'Scene snapshot: ' + json.dumps(scene) + '\nUser request: ' + s.prompt)
+                  'Scene snapshot: ' + json.dumps(scene) +
+                  '\nExecution feedback (scene may also have been edited manually): ' +
+                  _execution_feedback + '\nUser request: ' + s.prompt)
         text_block('Codex_Result.py', '')
         text_block('Codex_Response.txt', '')
-        _job = Job(s.execution_mode)
+        _job = Job(s.execution_mode, _session_id)
         s.status = 'Codex is working …'
         threading.Thread(target=worker, args=(_job, binary, model, s.effort, prompt), daemon=True).start()
         return {'FINISHED'}
@@ -249,17 +300,20 @@ class CODEX_OT_apply(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
+        global _execution_feedback
         text = bpy.data.texts.get('Codex_Result.py')
         if _job or not text or not text.as_string().strip():
             return {'CANCELLED'}
         try:
             exec(compile(text.as_string(), text.name, 'exec'), {'bpy': bpy, '__name__': '__main__'})
         except Exception as exc:
+            _execution_feedback = 'Execution failed (partial scene changes possible):\n' + traceback.format_exc()[-6000:]
             text_block('Codex_Response.txt', traceback.format_exc())
             self.report({'ERROR'}, str(exc))
             context.window_manager.codex_state.status = 'Python error — open response for details'
             # FINISHED preserves undo for partial scene changes.
             return {'FINISHED'}
+        _execution_feedback = 'Latest generated code was applied successfully.'
         context.window_manager.codex_state.status = 'Applied to scene'
         return {'FINISHED'}
 
@@ -276,6 +330,8 @@ class CODEX_PT_panel(bpy.types.Panel):
         s = context.window_manager.codex_state
         col = layout.column()
         col.enabled = _job is None
+        col.label(text='Conversation active' if _session_id else 'New conversation')
+        col.operator('codex.new_conversation', icon='ADD')
         col.prop(s, 'prompt', text='')
         col.prop(s, 'model')
         if s.model == 'CUSTOM':
@@ -296,7 +352,7 @@ class CODEX_PT_panel(bpy.types.Panel):
             row.operator('codex.apply', text='Apply to scene', icon='CHECKMARK')
 
 
-classes = (CODEX_PG_state, CODEX_OT_send, CODEX_OT_cancel, CODEX_OT_open, CODEX_OT_apply, CODEX_PT_panel)
+classes = (CODEX_PG_state, CODEX_OT_new_conversation, CODEX_OT_send, CODEX_OT_cancel, CODEX_OT_open, CODEX_OT_apply, CODEX_PT_panel)
 
 
 def register():
@@ -304,16 +360,18 @@ def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.WindowManager.codex_state = bpy.props.PointerProperty(type=CODEX_PG_state)
+    reset_conversation()
+    bpy.app.handlers.load_pre.append(reset_conversation)
     _registered = True
     bpy.app.timers.register(tick, first_interval=0.25, persistent=True)
 
 
 def unregister():
-    global _registered, _job
+    global _registered
     _registered = False
-    if _job:
-        _job.stop()
-        _job = None
+    if reset_conversation in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(reset_conversation)
+    reset_conversation()
     if bpy.app.timers.is_registered(tick):
         bpy.app.timers.unregister(tick)
     del bpy.types.WindowManager.codex_state

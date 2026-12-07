@@ -19,7 +19,17 @@ with tempfile.TemporaryDirectory() as tmp:
     fake.write_text('''#!/usr/bin/env python3
 import json, sys, pathlib
 assert 'read-only' in sys.argv
-assert 'Scene snapshot:' in sys.stdin.read()
+prompt = sys.stdin.read()
+assert 'Scene snapshot:' in prompt
+assert '--ephemeral' not in sys.argv
+marker = pathlib.Path(__file__).with_name('called')
+if marker.exists():
+    assert sys.argv[sys.argv.index('resume')+1] == '11111111-1111-4111-8111-111111111111'
+    assert 'applied successfully' in prompt
+else:
+    assert 'resume' not in sys.argv
+    marker.touch()
+print(json.dumps({'type': 'thread.started', 'thread_id': '11111111-1111-4111-8111-111111111111'}))
 pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
 'message': 'Test cube created',
 'code': "bpy.ops.mesh.primitive_cube_add(); bpy.context.object.name = 'CodexSmoke'"}))
@@ -32,6 +42,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
         time.sleep(0.05)
         addon.tick()
     assert addon._job is None
+    assert addon._session_id == '11111111-1111-4111-8111-111111111111'
     assert 'Test cube' in bpy.data.texts['Codex_Response.txt'].as_string()
     assert bpy.data.objects.get('CodexSmoke') is None
     assert bpy.ops.codex.apply() == {'FINISHED'}
@@ -48,6 +59,10 @@ pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
     assert addon._job is None
     assert bpy.data.objects.get('CodexSmoke')
     assert s.status == 'Applied to scene'
+    assert bpy.ops.codex.new_conversation() == {'FINISHED'}
+    assert addon._session_id == ''
+    assert not bpy.data.texts['Codex_Result.py'].as_string()
+    (Path(tmp) / 'called').unlink()
     # Empty answers must not execute stale code.
     job = addon.Job('IMMEDIATE')
     addon._job = job
@@ -73,7 +88,12 @@ pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps({
     assert job.cancel.is_set()
     if job.process:
         assert job.process.poll() is not None
+addon._session_id = 'old-session'
+addon.reset_conversation()
+assert addon._session_id == ''
+assert addon.reset_conversation in bpy.app.handlers.load_pre
 addon.unregister()
+assert addon.reset_conversation not in bpy.app.handlers.load_pre
 addon.register()
 addon.unregister()
 print('CODEX_SMOKE_OK')

@@ -30,7 +30,7 @@ Generated Python runs with full Blender Python permissions. Save important scene
 
 **Codex default** uses your CLI's configured model. **Custom model ID** accepts another model ID. Available models and reasoning levels depend on your account, CLI and model. `ultra` is passed through unchanged; unsupported settings appear as CLI errors.
 
-The add-on sends your prompt and a scene snapshot (Blender version, mode, active object, and names, types, positions and selection of up to 200 objects). It uses your existing CLI login and calls `codex exec` without a shell in a temporary directory with the read-only CLI sandbox. Generated code is executed separately inside Blender according to the selected execution mode. Requests are independent; chat history and an autonomous feedback loop are not implemented. Requests time out after ten minutes.
+The add-on sends your prompt and a scene snapshot (Blender version, mode, active object, and names, types, positions and selection of up to 200 objects). It uses your existing CLI login and calls `codex exec` without a shell in a temporary directory with the read-only CLI sandbox. Generated code is executed separately inside Blender according to the selected execution mode. Follow-up requests resume the same Codex session by its explicit ID. Each request includes a fresh scene snapshot and execution feedback. Use **New conversation** to start over. Opening a Blender file or restarting/reloading the add-on also starts a new conversation. The session ID is held in memory, not saved in the `.blend` file. Codex stores conversation history in `$CODEX_HOME/sessions` (normally `~/.codex/sessions`); resetting the conversation does not delete those files. An autonomous feedback loop is not implemented. Requests time out after ten minutes.
 
 ## Validation
 
@@ -38,7 +38,7 @@ The add-on sends your prompt and a scene snapshot (Blender version, mode, active
 blender --background --factory-startup --python-exit-code 1 --python tests/smoke.py
 ```
 
-Tests use a fake CLI process inside Blender 5.3 to check registration, reload, review and immediate execution, captured execution mode, empty code, CLI errors, and cancellation. Live model calls and graphical layout are not covered. Declared minimum version: Blender 4.2 (not separately tested).
+Tests use a fake CLI process inside Blender 5.3 to check registration, reload, session capture and resume, conversation reset, execution feedback, review and immediate execution, captured execution mode, empty code, CLI errors, and cancellation. Live model calls and graphical layout are not covered. Declared minimum version: Blender 4.2 (not separately tested).
 
 CLI documentation: https://developers.openai.com/codex/noninteractive/
 
